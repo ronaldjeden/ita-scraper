@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+
+# Playwright / local browser profile (cookies, cache)
+matrix_playwright_profile/
+
+# Debug output from runs
+matrix_debug/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# Unrelated logs in this folder (do not commit)
+*.log
+gpcc_*.yaml
