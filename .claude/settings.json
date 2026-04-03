@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "fli": {
+      "command": "/usr/local/bin/fli-mcp"
+    }
+  }
+}
