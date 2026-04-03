@@ -48,6 +48,47 @@ MONTH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Day-of-week abbreviations used by Matrix calendar cells (e.g. "Fr", "Sa", "Su")
+_DOW_ABBR_RE = re.compile(
+    r"^(Mo|Tu|We|Th|Fr|Sa|Su|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b", re.I
+)
+_WEEKEND_ABBRS = frozenset({"fr", "fri", "sa", "sat", "su", "sun"})
+
+# Alliance → IATA carrier codes (used in ITA Matrix routing codes)
+ALLIANCE_CARRIERS: dict[str, list[str]] = {
+    "skyteam": [
+        "AF",  # Air France
+        "KL",  # KLM
+        "DL",  # Delta
+        "KE",  # Korean Air
+        "AZ",  # ITA Airways
+        "AM",  # Aeromexico
+        "AR",  # Aerolineas Argentinas
+        "CI",  # China Airlines
+        "CZ",  # China Southern
+        "GA",  # Garuda Indonesia
+        "KQ",  # Kenya Airways
+        "ME",  # Middle East Airlines
+        "MU",  # China Eastern
+        "OK",  # Czech Airlines
+        "RO",  # TAROM
+        "SV",  # Saudia
+        "SU",  # Aeroflot
+        "VN",  # Vietnam Airlines
+        "UX",  # Air Europa
+        "XN",  # XiamenAir (SkyTeam associate)
+    ],
+    "star alliance": [
+        "LH", "UA", "AC", "NH", "SQ", "TK", "SK", "OS", "LX", "SN",
+        "TP", "MS", "ET", "AI", "CA", "NZ", "AV", "CM", "OU", "OZ",
+        "SA", "TG", "ZH", "A3",
+    ],
+    "oneworld": [
+        "AA", "BA", "QF", "CX", "JL", "IB", "AY", "MH", "QR", "RJ",
+        "S7", "UL", "AT", "FJ",
+    ],
+}
+
 
 @dataclass
 class SearchConfig:
@@ -74,6 +115,7 @@ class SearchConfig:
     destination_extension: str
     allow_airport_changes: bool
     available_only: bool
+    weekend_only: bool
 
 
 def first_of_next_month(today: Optional[dt.date] = None) -> dt.date:
@@ -115,6 +157,22 @@ def summarize_cell_date_hint(text: str) -> Optional[str]:
         ) and re.match(r"^\d{1,2}$", lines[1]):
             return f"{lines[0]} {lines[1]}"
     return lines[0] if lines else None
+
+
+def cell_day_of_week_abbr(text: str) -> Optional[str]:
+    """Return the day-of-week abbreviation (e.g. 'Fr', 'Sa') from a calendar cell, or None."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    for line in lines:
+        m = _DOW_ABBR_RE.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def is_weekend_cell(text: str) -> bool:
+    """True if the calendar cell's day abbreviation is Friday, Saturday, or Sunday."""
+    abbr = cell_day_of_week_abbr(text)
+    return abbr is not None and abbr.lower() in _WEEKEND_ABBRS
 
 
 def parse_fare_from_matrix_day_cell(text: str) -> Optional[float]:
@@ -798,9 +856,19 @@ def extract_calendar_grid_prices(page, include_plain_numbers: bool = False) -> L
     return prices
 
 
-def extract_calendar_month_fare_details(page) -> tuple[list[float], Optional[str], Optional[float]]:
+@dataclass
+class MonthFareResult:
+    fares: list[float]
+    cheapest_hint: Optional[str]
+    cheapest_fare: Optional[float]
+    weekend_fares: list[float]
+    weekend_cheapest_hint: Optional[str]
+    weekend_cheapest_fare: Optional[float]
+
+
+def extract_calendar_month_fare_details(page) -> MonthFareResult:
     """
-    Returns (all fares, hint for cheapest day cell e.g. 'Fr 10', cheapest fare).
+    Returns fare data for all days and weekend-only (Fri/Sat/Sun) days.
     """
     cells = page.locator("button.mat-calendar-body-cell, [role='button'].mat-calendar-body-cell")
     if cells.count() == 0:
@@ -808,6 +876,7 @@ def extract_calendar_month_fare_details(page) -> tuple[list[float], Optional[str
 
     cell_texts: list[str] = []
     fares: list[float] = []
+    weekend_fares: list[float] = []
     max_cells = min(cells.count(), 80)
 
     for i in range(max_cells):
@@ -820,9 +889,11 @@ def extract_calendar_month_fare_details(page) -> tuple[list[float], Optional[str
         if fare is None:
             continue
         fares.append(fare)
+        if is_weekend_cell(text):
+            weekend_fares.append(fare)
 
     if not fares:
-        return [], None, None
+        return MonthFareResult([], None, None, [], None, None)
 
     min_f = min(fares)
     hint: Optional[str] = None
@@ -832,7 +903,18 @@ def extract_calendar_month_fare_details(page) -> tuple[list[float], Optional[str
             hint = summarize_cell_date_hint(text)
             break
 
-    return fares, hint, min_f
+    wk_min: Optional[float] = min(weekend_fares) if weekend_fares else None
+    wk_hint: Optional[str] = None
+    if wk_min is not None:
+        for text in cell_texts:
+            if not is_weekend_cell(text):
+                continue
+            f = parse_fare_from_matrix_day_cell(text)
+            if f is not None and abs(f - wk_min) < 0.01:
+                wk_hint = summarize_cell_date_hint(text)
+                break
+
+    return MonthFareResult(fares, hint, min_f, weekend_fares, wk_hint, wk_min)
 
 
 def go_next_month(page) -> bool:
@@ -873,8 +955,8 @@ def scrape_year(page, months: int, include_plain_numbers: bool = False) -> List[
         # Wait until any async work has settled, then read the currently visible month grid.
         wait_for_spinner_gone(page, timeout_ms=60_000)
         month_title = current_month_title(page)
-        fares, best_hint, _best_f = extract_calendar_month_fare_details(page)
-        if not fares:
+        result = extract_calendar_month_fare_details(page)
+        if not result.fares:
             prices = extract_calendar_grid_prices(
                 page, include_plain_numbers=include_plain_numbers
             )
@@ -896,15 +978,21 @@ def scrape_year(page, months: int, include_plain_numbers: bool = False) -> List[
                 "min_price": min_p,
                 "price_count": len(month_prices),
                 "cheapest_day_hint": None,
+                "weekend_min_price": None,
+                "weekend_price_count": 0,
+                "weekend_cheapest_hint": None,
             }
         else:
-            month_prices = fares
+            month_prices = result.fares
             min_p = min(month_prices)
             row = {
                 "month": month_title,
                 "min_price": min_p,
                 "price_count": len(month_prices),
-                "cheapest_day_hint": best_hint,
+                "cheapest_day_hint": result.cheapest_hint,
+                "weekend_min_price": result.weekend_cheapest_fare,
+                "weekend_price_count": len(result.weekend_fares),
+                "weekend_cheapest_hint": result.weekend_cheapest_hint,
             }
         rows.append(row)
         seen_months.add(month_title)
@@ -1029,10 +1117,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--origin-extension", default="")
     parser.add_argument("--destination-routing", default="")
     parser.add_argument("--destination-extension", default="")
+    parser.add_argument(
+        "--alliance",
+        default="",
+        help="Restrict to an airline alliance (skyteam, star alliance, oneworld). "
+        "Sets origin routing codes to the alliance's carrier codes.",
+    )
+    parser.add_argument(
+        "--airlines",
+        default="",
+        help="Comma-separated IATA airline codes to restrict routing (e.g. 'AF,KL,DL'). "
+        "Overrides --alliance if both given.",
+    )
     parser.add_argument("--allow-airport-changes", action="store_true", default=True)
     parser.add_argument("--no-allow-airport-changes", action="store_false", dest="allow_airport_changes")
     parser.add_argument("--available-only", action="store_true", default=True)
     parser.add_argument("--include-unavailable", action="store_false", dest="available_only")
+    parser.add_argument(
+        "--weekend-only",
+        action="store_true",
+        default=False,
+        help="Only show weekend (Fri/Sat/Sun departure) fares in the output.",
+    )
     parser.add_argument("--months", type=int, default=12)
     parser.add_argument("--headless", action="store_true", default=False)
     parser.add_argument("--debug-dir", default="matrix_debug")
@@ -1105,8 +1211,27 @@ def _launch_context(playwright, args):
     return context, page, browser
 
 
+def _resolve_routing_codes(args) -> str:
+    """Build origin routing codes from --airlines, --alliance, or --origin-routing."""
+    if args.airlines:
+        codes = [c.strip().upper() for c in args.airlines.split(",") if c.strip()]
+        return " ".join(codes)
+    if args.alliance:
+        key = args.alliance.lower().strip()
+        carriers = ALLIANCE_CARRIERS.get(key)
+        if carriers is None:
+            avail = ", ".join(sorted(ALLIANCE_CARRIERS.keys()))
+            print(f"Unknown alliance {args.alliance!r}. Available: {avail}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Alliance filter: {args.alliance} ({len(carriers)} carriers)")
+        return " ".join(carriers)
+    return args.origin_routing
+
+
 def main() -> int:
     args = parse_args()
+    origin_routing = _resolve_routing_codes(args)
+
     cfg = SearchConfig(
         origin=args.origin,
         destination=args.destination,
@@ -1124,12 +1249,13 @@ def main() -> int:
         cabin=args.cabin,
         currency=args.currency,
         sales_city=args.sales_city,
-        origin_routing=args.origin_routing,
+        origin_routing=origin_routing,
         origin_extension=args.origin_extension,
         destination_routing=args.destination_routing,
         destination_extension=args.destination_extension,
         allow_airport_changes=args.allow_airport_changes,
         available_only=args.available_only,
+        weekend_only=args.weekend_only,
     )
 
     debug_dir = Path(args.debug_dir)
@@ -1215,18 +1341,60 @@ def main() -> int:
             if browser is not None:
                 browser.close()
 
-    global_lowest = min(r["min_price"] for r in data if r.get("min_price") is not None)
-    print(f"\nLowest business fares for {cfg.origin} -> {cfg.destination} (next {args.months} months):")
-    print("-" * 72)
-    for row in data:
-        hint = row.get("cheapest_day_hint")
-        hint_s = f"  @ {hint}" if hint else ""
-        print(
-            f"{row['month']:<25} min: {row['min_price']:>8.2f}   "
-            f"n={row['price_count']:<3}{hint_s}"
-        )
-    print("-" * 72)
-    print(f"GLOBAL LOWEST: {global_lowest:.2f}")
+    weekend_mode = cfg.weekend_only
+    alliance_label = f" [{args.alliance.upper()}]" if args.alliance else ""
+    mode_label = " (weekends only)" if weekend_mode else ""
+
+    if weekend_mode:
+        # Filter to months that have weekend fares
+        wk_data = [r for r in data if r.get("weekend_min_price") is not None]
+        if not wk_data:
+            print("No weekend fares found in any month.", file=sys.stderr)
+            # Fall back to showing all data
+            weekend_mode = False
+
+    print(
+        f"\nLowest fares for {cfg.origin} -> {cfg.destination}{alliance_label}"
+        f" (next {args.months} months){mode_label}:"
+    )
+    print("-" * 80)
+
+    if weekend_mode:
+        for row in data:
+            wk_price = row.get("weekend_min_price")
+            wk_hint = row.get("weekend_cheapest_hint")
+            wk_count = row.get("weekend_price_count", 0)
+            if wk_price is not None:
+                hint_s = f"  @ {wk_hint}" if wk_hint else ""
+                print(
+                    f"{row['month']:<25} wknd min: {wk_price:>8.2f}   "
+                    f"n={wk_count:<3}{hint_s}"
+                )
+            else:
+                print(f"{row['month']:<25} wknd min:      n/a")
+        wk_prices = [r["weekend_min_price"] for r in data if r.get("weekend_min_price") is not None]
+        if wk_prices:
+            print("-" * 80)
+            print(f"GLOBAL LOWEST (weekends): {min(wk_prices):.2f}")
+    else:
+        for row in data:
+            hint = row.get("cheapest_day_hint")
+            hint_s = f"  @ {hint}" if hint else ""
+            wk_extra = ""
+            wk_price = row.get("weekend_min_price")
+            if wk_price is not None:
+                wk_extra = f"  | wknd: {wk_price:>8.2f}"
+            print(
+                f"{row['month']:<25} min: {row['min_price']:>8.2f}   "
+                f"n={row['price_count']:<3}{hint_s}{wk_extra}"
+            )
+        print("-" * 80)
+        global_lowest = min(r["min_price"] for r in data if r.get("min_price") is not None)
+        print(f"GLOBAL LOWEST: {global_lowest:.2f}")
+        wk_prices = [r["weekend_min_price"] for r in data if r.get("weekend_min_price") is not None]
+        if wk_prices:
+            print(f"GLOBAL LOWEST (weekends): {min(wk_prices):.2f}")
+
     return 0
 
 
